@@ -14,6 +14,11 @@ on:
           - restart
           - update
           - check
+          - audit
+      recipient:
+        description: Публичный сертификат одноразового отчёта (только audit)
+        type: string
+        required: false
 permissions: {}
 concurrency:
   group: klyro-vps
@@ -30,7 +35,7 @@ jobs:
           TASK: ${{ inputs.task }}
         run: |
           case "$TASK" in
-            status|backup|restart|update|check) ssh -V ;;
+            status|backup|restart|update|check|audit) ssh -V ;;
             *) exit 2 ;;
           esac
       - name: Обслуживание Klyro
@@ -38,6 +43,7 @@ jobs:
         shell: bash
         env:
           TASK: ${{ inputs.task }}
+          RECIPIENT: ${{ inputs.recipient }}
           CONFIG: ${{ secrets.KLYRO_VPS }}
         run: |
           set -euo pipefail
@@ -47,7 +53,10 @@ jobs:
           fi
           umask 077
           dir=$(mktemp -d)
-          trap 'rm -f -- "$dir/key" "$dir/hosts" "$dir/result"; rmdir "$dir"' EXIT
+          trap 'rm -f -- "$dir/key" "$dir/hosts" "$dir/result" "$dir/recipient.pem"; rmdir "$dir"' EXIT
+          if [[ "$TASK" == audit ]]; then
+            printf '%s' "$RECIPIENT" | base64 -d | openssl x509 -inform DER -out "$dir/recipient.pem"
+          fi
           target=$(python3 - "$dir" <<'PY'
           import os, sys, json, base64, pathlib, ipaddress
           folder=pathlib.Path(sys.argv[1])
@@ -71,6 +80,16 @@ jobs:
           if [[ $rc == 255 ]]; then
             echo "::error::Ошибка SSH. Проверьте адрес, порт, ключ и доступ для klyro-ops."
             exit 1
+          fi
+          if [[ "$TASK" == audit ]]; then
+            if [[ "$rc" != 0 || ! -s "$dir/result" ]]; then
+              echo "::error::VPS не вернул сводку. Проверьте подключение audit."
+              exit 1
+            fi
+            test "$(stat -c%s "$dir/result")" -lt 8192
+            report=$(openssl cms -encrypt -binary -aes-256-gcm -outform DER -in "$dir/result" -recip "$dir/recipient.pem" -keyopt rsa_padding_mode:oaep | base64 -w0)
+            printf 'disk-report=%s\n' "$report"
+            exit 0
           fi
           grep -Ex '(health|backup|restart|update|relay|edge|reports|timer)=(ok|inactive|current|failed|unavailable)|release=[0-9.]{3,20}(-beta)?|(server_errors|client_errors|errors_24h)=[0-9]{1,10}' "$dir/result" | head -20
           if [[ "$TASK" == status ]]; then TASK=health; fi

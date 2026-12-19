@@ -1,0 +1,78 @@
+name: Klyro VPS
+run-name: Klyro VPS · ${{ inputs.task }}
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Действие (check проверяет только GitHub)
+        type: choice
+        required: true
+        default: status
+        options:
+          - status
+          - backup
+          - restart
+          - update
+          - check
+permissions: {}
+concurrency:
+  group: klyro-vps
+  cancel-in-progress: false
+jobs:
+  control:
+    if: github.repository == 'ExtraTools/Klyro' && github.ref == 'refs/heads/beta'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Проверка задания
+        shell: bash
+        env:
+          TASK: ${{ inputs.task }}
+        run: |
+          case "$TASK" in
+            status|backup|restart|update|check) ssh -V ;;
+            *) exit 2 ;;
+          esac
+      - name: Обслуживание Klyro
+        if: inputs.task != 'check'
+        shell: bash
+        env:
+          TASK: ${{ inputs.task }}
+          CONFIG: ${{ secrets.KLYRO_VPS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CONFIG" ]]; then
+            echo "::error::Добавьте секрет KLYRO_VPS в настройки Actions."
+            exit 1
+          fi
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -f -- "$dir/key" "$dir/hosts" "$dir/result"; rmdir "$dir"' EXIT
+          target=$(python3 - "$dir" <<'PY'
+          import os, sys, json, base64, pathlib, ipaddress
+          folder=pathlib.Path(sys.argv[1])
+          data=json.loads(base64.b64decode(''.join(os.environ["CONFIG"].split()),validate=True))
+          ip=ipaddress.IPv4Address(data['ip'])
+          port=int(data['port'])
+          if not ip.is_global or not 1<=port<=65535: sys.exit(2)
+          host=base64.b64encode(base64.b64decode(data['host'], validate=True)).decode()
+          (folder/'hosts').write_text('klyro-vps ssh-ed25519 '+host+'\n')
+          (folder/'key').write_text(data['key'].strip()+'\n')
+          print(ip,port)
+          PY
+          )
+          unset CONFIG
+          read -r ip port <<< "$target"
+          rc=0
+          ssh -F /dev/null -nT -i "$dir/key" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o ForwardAgent=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o HostKeyAlias=klyro-vps \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/hosts" -o GlobalKnownHostsFile=/dev/null \
+            "klyro-ops@$ip" "$TASK" > "$dir/result" 2>/dev/null || rc=$?
+          if [[ $rc == 255 ]]; then
+            echo "::error::Ошибка SSH. Проверьте адрес, порт, ключ и доступ для klyro-ops."
+            exit 1
+          fi
+          grep -Ex '(health|backup|restart|update|relay|edge|reports|timer)=(ok|inactive|current|failed|unavailable)|release=[0-9.]{3,20}(-beta)?|(server_errors|client_errors|errors_24h)=[0-9]{1,10}' "$dir/result" | head -20
+          if [[ "$TASK" == status ]]; then TASK=health; fi
+          test "$rc" = 0
+          grep -qxE "$TASK=(ok|current)" "$dir/result"
